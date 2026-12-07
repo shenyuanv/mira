@@ -1,0 +1,42 @@
+{
+  "Name": "Mira IP & Location",
+  "Version": "1.0.0",
+  "Author": "mira",
+  "Category": "Mira Tools",
+  "CategoryIcon": "imgs/category",
+  "Description": "Cross-platform (macOS & Windows) live IP and GeoIP location display with large readable SVG rendering for keys and touchbar.",
+  "Icon": "imgs/plugin",
+  "CodePath": "plugin/index.html",
+  "SDKVersion": 2,
+  "OS": [
+    {
+      "Platform": "mac",
+      "MinimumVersion": "10.15"
+    },
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Software": {
+    "MinimumVersion": "3.0"
+  },
+  "UUID": "com.mira.ip",
+  "Actions": [
+    {
+      "UUID": "com.mira.ip.location",
+      "Name": "IP & Location",
+      "Icon": "imgs/action",
+      "Tooltip": "Shows current exit IP country, city/region, and optional IP/ASN. Auto-refreshes and works on macOS & Windows.",
+      "PropertyInspectorPath": "ui/settings.html",
+      "Controllers": ["Keypad", "Information", "Encoder"],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/action",
+          "TitleAlignment": "middle"
+        }
+      ]
+    }
+  ]
+}

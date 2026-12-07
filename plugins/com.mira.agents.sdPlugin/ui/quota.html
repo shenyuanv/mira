@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Antigravity Quota Bar</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #22252a;
+      color: #e5e7eb;
+      margin: 12px;
+      font-size: 12px;
+    }
+    .row { margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; }
+    label { color: #9ca3af; }
+    select {
+      background: #16181c;
+      color: #f3f4f6;
+      border: 1px solid #3b3f47;
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-size: 12px;
+    }
+    .hint { color: #6b7280; font-size: 11px; margin-top: 8px; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <label for="pool">Quota Pool</label>
+    <select id="pool">
+      <option value="gemini-weekly">Gemini (Weekly + 5h)</option>
+      <option value="3p-weekly">Claude / GPT (Weekly + 5h)</option>
+      <option value="gemini-5h">Gemini (5-Hour Only)</option>
+      <option value="3p-5h">Claude / GPT (5-Hour Only)</option>
+    </select>
+  </div>
+  <div class="hint">
+    Full bar = 100% remaining, empty bar = 0% left.<br/>
+    Tap/press to refresh immediately (auto-refreshes every 60s).
+  </div>
+  <script>
+    let ws = null, uuid = null, settings = { pool: "gemini-weekly" };
+    function save() {
+      settings.pool = document.getElementById("pool").value;
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ event: "setSettings", context: uuid, payload: settings }));
+      }
+    }
+    document.getElementById("pool").addEventListener("change", save);
+    function connectElgatoStreamDeckSocket(inPort, inUUID, inRegisterEvent, inInfo, inActionInfo) {
+      uuid = inUUID;
+      try {
+        const ai = JSON.parse(inActionInfo);
+        if (ai.payload && ai.payload.settings) settings = Object.assign(settings, ai.payload.settings);
+      } catch {}
+      document.getElementById("pool").value = settings.pool || "gemini-weekly";
+      ws = new WebSocket("ws://127.0.0.1:" + inPort);
+      ws.onopen = () => ws.send(JSON.stringify({ event: inRegisterEvent, uuid: inUUID }));
+    }
+  </script>
+</body>
+</html>

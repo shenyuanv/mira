@@ -1,0 +1,70 @@
+{
+  "Name": "Mira Agent Monitor",
+  "Version": "1.0.0",
+  "Author": "mira",
+  "Category": "Mira Agents",
+  "CategoryIcon": "imgs/category",
+  "Description": "Live multi-agent session monitor for Antigravity (agy), Codex, and Claude Code.",
+  "Icon": "imgs/plugin",
+  "CodePath": "plugin/index.js",
+  "SDKVersion": 2,
+  "Nodejs": {
+    "Version": "20"
+  },
+  "OS": [
+    {
+      "Platform": "mac",
+      "MinimumVersion": "12"
+    }
+  ],
+  "Software": {
+    "MinimumVersion": "3.0"
+  },
+  "UUID": "com.mira.agents",
+  "Actions": [
+    {
+      "UUID": "com.mira.agents.overview",
+      "Name": "Agent Overview",
+      "Icon": "imgs/overview",
+      "Tooltip": "Shows count of active AI agent sessions and latest active task. Press to focus terminal.",
+      "Controllers": ["Keypad", "Information", "Encoder", "Knob"],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/overview",
+          "TitleAlignment": "middle"
+        }
+      ]
+    },
+    {
+      "UUID": "com.mira.agents.slot",
+      "Name": "Agent Session Slot",
+      "Icon": "imgs/slot",
+      "Tooltip": "Displays a live AI agent session (status + title + time). Rotate knob to cycle, press to focus iTerm2.",
+      "PropertyInspectorPath": "ui/slot.html",
+      "Controllers": ["Keypad", "Information", "Encoder", "Knob"],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/slot",
+          "TitleAlignment": "middle"
+        }
+      ]
+    },
+    {
+      "UUID": "com.mira.agents.quota",
+      "Name": "Antigravity Quota Bar",
+      "Icon": "imgs/overview",
+      "Tooltip": "Large Touchbar progress bar showing Antigravity remaining quota (full = 100% left, empty = 0% left).",
+      "PropertyInspectorPath": "ui/quota.html",
+      "Controllers": ["Keypad", "Information", "Encoder", "Knob"],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/overview",
+          "TitleAlignment": "middle"
+        }
+      ]
+    }
+  ]
+}

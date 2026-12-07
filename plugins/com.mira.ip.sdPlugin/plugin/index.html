@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>com.mira.ip</title>
+</head>
+<body>
+<script>
+"use strict";
+
+var ws = null;
+var pluginUUID = null;
+var instances = {}; // context -> { settings, timer, lastData }
+
+var DEFAULT_SETTINGS = {
+  layout: "touchbar", // "touchbar" (142x66) or "key" (144x144)
+  showCountry: true,
+  showRegion: true,
+  showIp: false,
+  showOrg: false,
+  refreshSec: 30,
+  fontSize: "large" // "medium" | "large" | "xl"
+};
+
+var COUNTRY_NAMES = {
+  SG: "Singapore", US: "United States", JP: "Japan", HK: "Hong Kong",
+  TW: "Taiwan", KR: "South Korea", GB: "United Kingdom", DE: "Germany",
+  FR: "France", NL: "Netherlands", CA: "Canada", AU: "Australia",
+  CN: "China", IN: "India", MY: "Malaysia", TH: "Thailand",
+  VN: "Vietnam", ID: "Indonesia", PH: "Philippines", CH: "Switzerland",
+  SE: "Sweden", NO: "Norway", FI: "Finland", IE: "Ireland"
+};
+
+function esc(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function send(obj) {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify(obj));
+  }
+}
+
+function setImage(context, svg) {
+  var b64 = btoa(unescape(encodeURIComponent(svg)));
+  send({
+    event: "setImage",
+    context: context,
+    payload: {
+      image: "data:image/svg+xml;base64," + b64,
+      target: 0
+    }
+  });
+}
+
+async function fetchJson(url) {
+  var sep = url.indexOf("?") >= 0 ? "&" : "?";
+  var res = await fetch(url + sep + "_t=" + Date.now(), { cache: "no-store" });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  return await res.json();
+}
+
+function normalize(raw) {
+  var code = (raw.country_iso || raw.countryCode || (raw.country && raw.country.length === 2 ? raw.country : "") || "").toUpperCase();
+  var country = (raw.country && raw.country.length > 2) ? raw.country : (COUNTRY_NAMES[code] || raw.country_name || code || "Unknown");
+  var region = raw.region_name || raw.regionName || raw.region || "";
+  var city = raw.city || "";
+  var sub = "";
+  if (city && city.toLowerCase() !== country.toLowerCase()) {
+    sub = city;
+  } else if (region && region.toLowerCase() !== country.toLowerCase()) {
+    sub = region;
+  }
+  var org = (raw.asn_org || raw.org || raw.isp || "").replace(/^AS\d+\s+/i, "");
+  return {
+    ip: raw.ip || raw.query || "",
+    code: code || country.slice(0, 2).toUpperCase(),
+    country: country,
+    sub: sub,
+    org: org
+  };
+}
+
+async function fetchLocation() {
+  var providers = [
+    "https://ipinfo.io/json",
+    "https://ifconfig.co/json",
+    "http://ip-api.com/json"
+  ];
+  for (var i = 0; i < providers.length; i++) {
+    try {
+      var raw = await fetchJson(providers[i]);
+      if (raw && (raw.ip || raw.query)) {
+        return normalize(raw);
+      }
+    } catch (e) {
+      // try next provider
+    }
+  }
+  throw new Error("Offline");
+}
+
+function accentForCode(code) {
+  if (code === "SG") return "#10b981"; // emerald
+  if (code === "US") return "#3b82f6"; // blue
+  if (code === "JP") return "#f43f5e"; // rose
+  if (code === "HK" || code === "TW") return "#f59e0b"; // amber
+  if (code === "GB" || code === "DE" || code === "NL") return "#8b5cf6"; // violet
+  return "#06b6d4"; // cyan
+}
+
+function renderTouchbarSvg(data, s) {
+  // 284x132 (2x crisp for 142x66 N4 Pro touchbar widget)
+  var accent = accentForCode(data.code);
+  var scale = s.fontSize === "xl" ? 1.15 : s.fontSize === "medium" ? 0.88 : 1.0;
+
+  var lines = [];
+  if (s.showCountry) lines.push({ text: data.country, main: true });
+  if (s.showRegion && data.sub) lines.push({ text: data.sub, main: false });
+  if (s.showIp && data.ip) lines.push({ text: data.ip, main: false, mono: true });
+  if (s.showOrg && data.org) lines.push({ text: data.org.slice(0, 20), main: false });
+  if (lines.length === 0) lines.push({ text: data.country || data.ip, main: true });
+
+  var body = "";
+  if (lines.length === 1) {
+    var fs = Math.round((lines[0].text.length > 10 ? 30 : 38) * scale);
+    body = '<text x="166" y="79" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="' + fs + '" font-weight="800">' + esc(lines[0].text) + "</text>";
+  } else if (lines.length === 2) {
+    var fs1 = Math.round((lines[0].text.length > 11 ? 26 : 32) * scale);
+    var fs2 = Math.round(21 * scale);
+    body =
+      '<text x="168" y="58" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="' + fs1 + '" font-weight="800">' + esc(lines[0].text) + "</text>" +
+      '<text x="168" y="96" text-anchor="middle" fill="#94a3b8" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="' + fs2 + '" font-weight="600">' + esc(lines[1].text) + "</text>";
+  } else {
+    var fsA = Math.round(24 * scale);
+    var fsB = Math.round(18 * scale);
+    body =
+      '<text x="168" y="42" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="' + fsA + '" font-weight="800">' + esc(lines[0].text) + "</text>" +
+      '<text x="168" y="75" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="' + fsB + '" font-weight="600">' + esc(lines[1].text) + "</text>" +
+      '<text x="168" y="106" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="' + fsB + '">' + esc(lines[2].text) + "</text>";
+  }
+
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="284" height="132" viewBox="0 0 284 132">' +
+    '<rect width="284" height="132" rx="18" fill="#0f172a"/>' +
+    '<rect x="3" y="3" width="278" height="126" rx="15" fill="none" stroke="' + accent + '" stroke-width="4" stroke-opacity="0.85"/>' +
+    '<rect x="14" y="24" width="62" height="84" rx="14" fill="' + accent + '" fill-opacity="0.22"/>' +
+    '<text x="45" y="78" text-anchor="middle" fill="' + accent + '" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="32" font-weight="900">' + esc(data.code) + "</text>" +
+    body +
+    "</svg>";
+}
+
+function renderKeySvg(data, s) {
+  var accent = accentForCode(data.code);
+  var scale = s.fontSize === "xl" ? 1.15 : s.fontSize === "medium" ? 0.88 : 1.0;
+  var mainSize = Math.round((data.country.length > 9 ? 18 : 22) * scale);
+  var subText = (s.showRegion && data.sub) ? data.sub : (s.showOrg && data.org ? data.org.slice(0, 14) : "");
+  var ipText = s.showIp ? data.ip : "";
+
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">' +
+    '<rect width="144" height="144" rx="18" fill="#0f172a"/>' +
+    '<rect x="3" y="3" width="138" height="138" rx="15" fill="none" stroke="' + accent + '" stroke-width="3" stroke-opacity="0.85"/>' +
+    '<rect x="42" y="14" width="60" height="32" rx="10" fill="' + accent + '" fill-opacity="0.24"/>' +
+    '<text x="72" y="37" text-anchor="middle" fill="' + accent + '" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="20" font-weight="900">' + esc(data.code) + "</text>" +
+    '<text x="72" y="80" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="' + mainSize + '" font-weight="800">' + esc(data.country) + "</text>" +
+    (subText ? '<text x="72" y="104" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="14" font-weight="600">' + esc(subText.slice(0, 15)) + "</text>" : "") +
+    (ipText ? '<text x="72" y="128" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="11">' + esc(ipText) + "</text>" : "") +
+    "</svg>";
+}
+
+function renderErrorSvg(layout, msg) {
+  if (layout === "touchbar") {
+    return '<svg xmlns="http://www.w3.org/2000/svg" width="284" height="132" viewBox="0 0 284 132">' +
+      '<rect width="284" height="132" rx="18" fill="#1f1215"/>' +
+      '<rect x="3" y="3" width="278" height="126" rx="15" fill="none" stroke="#ef4444" stroke-width="4"/>' +
+      '<text x="142" y="76" text-anchor="middle" fill="#fca5a5" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="28" font-weight="800">' + esc(msg) + "</text>" +
+      "</svg>";
+  }
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">' +
+    '<rect width="144" height="144" rx="18" fill="#1f1215"/>' +
+    '<rect x="3" y="3" width="138" height="138" rx="15" fill="none" stroke="#ef4444" stroke-width="3"/>' +
+    '<text x="72" y="80" text-anchor="middle" fill="#fca5a5" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="20" font-weight="800">' + esc(msg) + "</text>" +
+    "</svg>";
+}
+
+function updateContext(context) {
+  var inst = instances[context];
+  if (!inst) return;
+  var s = inst.settings;
+  fetchLocation().then(function(data) {
+    inst.lastData = data;
+    var svg = s.layout === "key" ? renderKeySvg(data, s) : renderTouchbarSvg(data, s);
+    setImage(context, svg);
+  }).catch(function() {
+    setImage(context, renderErrorSvg(s.layout, "IP Offline"));
+  });
+}
+
+function scheduleContext(context) {
+  var inst = instances[context];
+  if (!inst) return;
+  if (inst.timer) clearInterval(inst.timer);
+  var sec = Math.max(10, parseInt(inst.settings.refreshSec, 10) || 30);
+  inst.timer = setInterval(function() {
+    updateContext(context);
+  }, sec * 1000);
+}
+
+function connectElgatoStreamDeckSocket(inPort, inPluginUUID, inRegisterEvent, inInfo) {
+  pluginUUID = inPluginUUID;
+  ws = new WebSocket("ws://127.0.0.1:" + inPort);
+
+  ws.onopen = function() {
+    send({ event: inRegisterEvent, uuid: pluginUUID });
+  };
+
+  ws.onmessage = function(evt) {
+    var msg;
+    try { msg = JSON.parse(evt.data); } catch (e) { return; }
+    var event = msg.event;
+    var context = msg.context;
+    var rawSettings = (msg.payload && msg.payload.settings) ? msg.payload.settings : {};
+
+    if (event === "willAppear" || event === "didReceiveSettings") {
+      var merged = Object.assign({}, DEFAULT_SETTINGS, rawSettings);
+      if (!instances[context]) instances[context] = { settings: merged, timer: null, lastData: null };
+      else instances[context].settings = merged;
+      updateContext(context);
+      scheduleContext(context);
+    } else if (event === "willDisappear") {
+      if (instances[context] && instances[context].timer) {
+        clearInterval(instances[context].timer);
+      }
+      delete instances[context];
+    } else if (event === "keyUp" || event === "touchTap" || event === "dialUp") {
+      updateContext(context);
+    }
+  };
+
+  ws.onclose = function() {
+    Object.keys(instances).forEach(function(ctx) {
+      if (instances[ctx] && instances[ctx].timer) clearInterval(instances[ctx].timer);
+    });
+    instances = {};
+  };
+}
+</script>
+</body>
+</html>

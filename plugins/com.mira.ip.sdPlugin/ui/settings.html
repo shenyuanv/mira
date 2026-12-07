@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Mira IP & Location Settings</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #22252a;
+      color: #e5e7eb;
+      margin: 12px;
+      font-size: 12px;
+    }
+    .row { margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; }
+    label { color: #cbd5e1; }
+    select, input[type="number"] {
+      background: #16181c;
+      color: #f8fafc;
+      border: 1px solid #3b3f47;
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-size: 12px;
+    }
+    .hint { color: #9ca3af; font-size: 11px; margin-top: 8px; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <label for="layout">Display Layout</label>
+    <select id="layout">
+      <option value="touchbar">Touchbar Wide (142x66)</option>
+      <option value="key">Square Key (144x144)</option>
+    </select>
+  </div>
+  <div class="row">
+    <label for="fontSize">Text Size</label>
+    <select id="fontSize">
+      <option value="medium">Medium</option>
+      <option value="large">Large (Default)</option>
+      <option value="xl">Extra Large</option>
+    </select>
+  </div>
+  <div class="row">
+    <label for="showCountry">Show Country</label>
+    <input type="checkbox" id="showCountry" />
+  </div>
+  <div class="row">
+    <label for="showRegion">Show City / Region</label>
+    <input type="checkbox" id="showRegion" />
+  </div>
+  <div class="row">
+    <label for="showIp">Show IP Address</label>
+    <input type="checkbox" id="showIp" />
+  </div>
+  <div class="row">
+    <label for="showOrg">Show ISP / Org</label>
+    <input type="checkbox" id="showOrg" />
+  </div>
+  <div class="row">
+    <label for="refreshSec">Auto-Refresh (sec)</label>
+    <input type="number" id="refreshSec" min="10" max="3600" step="5" style="width:70px" />
+  </div>
+  <div class="hint">
+    Cross-platform HTML plugin (macOS &amp; Windows).<br/>
+    Tap/press anytime to force refresh.
+  </div>
+  <script>
+    var ws = null, uuid = null;
+    var settings = {
+      layout: "touchbar",
+      fontSize: "large",
+      showCountry: true,
+      showRegion: true,
+      showIp: false,
+      showOrg: false,
+      refreshSec: 30
+    };
+
+    function bind() {
+      document.getElementById("layout").value = settings.layout;
+      document.getElementById("fontSize").value = settings.fontSize;
+      document.getElementById("showCountry").checked = !!settings.showCountry;
+      document.getElementById("showRegion").checked = !!settings.showRegion;
+      document.getElementById("showIp").checked = !!settings.showIp;
+      document.getElementById("showOrg").checked = !!settings.showOrg;
+      document.getElementById("refreshSec").value = settings.refreshSec;
+    }
+
+    function save() {
+      settings.layout = document.getElementById("layout").value;
+      settings.fontSize = document.getElementById("fontSize").value;
+      settings.showCountry = document.getElementById("showCountry").checked;
+      settings.showRegion = document.getElementById("showRegion").checked;
+      settings.showIp = document.getElementById("showIp").checked;
+      settings.showOrg = document.getElementById("showOrg").checked;
+      settings.refreshSec = Math.max(10, parseInt(document.getElementById("refreshSec").value, 10) || 30);
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ event: "setSettings", context: uuid, payload: settings }));
+      }
+    }
+
+    ["layout", "fontSize", "showCountry", "showRegion", "showIp", "showOrg", "refreshSec"].forEach(function(id) {
+      document.getElementById(id).addEventListener("change", save);
+    });
+
+    function connectElgatoStreamDeckSocket(inPort, inUUID, inRegisterEvent, inInfo, inActionInfo) {
+      uuid = inUUID;
+      try {
+        var ai = JSON.parse(inActionInfo);
+        if (ai.payload && ai.payload.settings) {
+          settings = Object.assign(settings, ai.payload.settings);
+        }
+      } catch (e) {}
+      bind();
+      ws = new WebSocket("ws://127.0.0.1:" + inPort);
+      ws.onopen = function() {
+        ws.send(JSON.stringify({ event: inRegisterEvent, uuid: inUUID }));
+      };
+    }
+  </script>
+</body>
+</html>

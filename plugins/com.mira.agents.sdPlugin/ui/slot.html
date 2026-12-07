@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Agent Session Slot</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #22252a;
+      color: #e5e7eb;
+      margin: 12px;
+      font-size: 12px;
+    }
+    .row { margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; }
+    label { color: #9ca3af; }
+    select, input {
+      background: #16181c;
+      color: #f3f4f6;
+      border: 1px solid #3b3f47;
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-size: 12px;
+    }
+    .hint { color: #6b7280; font-size: 11px; margin-top: 8px; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <label for="slot">Session Slot #</label>
+    <select id="slot">
+      <option value="1">Slot 1 (Most recent)</option>
+      <option value="2">Slot 2</option>
+      <option value="3">Slot 3</option>
+      <option value="4">Slot 4</option>
+      <option value="5">Slot 5</option>
+      <option value="6">Slot 6</option>
+      <option value="7">Slot 7</option>
+      <option value="8">Slot 8</option>
+    </select>
+  </div>
+  <div class="row">
+    <label for="activeOnly">Active sessions only</label>
+    <input type="checkbox" id="activeOnly" />
+  </div>
+  <div class="hint">
+    Shows live Antigravity (agy) &amp; Codex/Claude sessions.<br/>
+    Press key to focus iTerm2; rotate knob to cycle sessions.
+  </div>
+  <script>
+    let ws = null, uuid = null, action = null, settings = { slot: 1, activeOnly: false };
+
+    function save() {
+      settings.slot = parseInt(document.getElementById("slot").value, 10) || 1;
+      settings.activeOnly = document.getElementById("activeOnly").checked;
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ event: "setSettings", context: uuid, payload: settings }));
+      }
+    }
+
+    document.getElementById("slot").addEventListener("change", save);
+    document.getElementById("activeOnly").addEventListener("change", save);
+
+    function connectElgatoStreamDeckSocket(inPort, inUUID, inRegisterEvent, inInfo, inActionInfo) {
+      uuid = inUUID;
+      try {
+        const ai = JSON.parse(inActionInfo);
+        action = ai.action;
+        if (ai.payload && ai.payload.settings) {
+          settings = Object.assign(settings, ai.payload.settings);
+        }
+      } catch {}
+      document.getElementById("slot").value = String(settings.slot || 1);
+      document.getElementById("activeOnly").checked = Boolean(settings.activeOnly);
+
+      ws = new WebSocket("ws://127.0.0.1:" + inPort);
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ event: inRegisterEvent, uuid: inUUID }));
+      };
+    }
+  </script>
+</body>
+</html>
