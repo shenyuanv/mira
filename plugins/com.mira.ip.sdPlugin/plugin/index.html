@@ -18,8 +18,14 @@ var DEFAULT_SETTINGS = {
   showRegion: true,
   showIp: false,
   showOrg: false,
+  showPing: false,
   refreshSec: 30,
   fontSize: "large" // "medium" | "large" | "xl"
+};
+
+var DEFAULT_PING_SETTINGS = {
+  layout: "touchbar",
+  refreshSec: 900 // 15 minutes
 };
 
 var COUNTRY_NAMES = {
@@ -104,6 +110,55 @@ async function fetchLocation() {
   throw new Error("Offline");
 }
 
+function pingColor(ping) {
+  if (!ping || !ping.ok || ping.ms == null) return "#ef4444"; // red (unreachable / timeout)
+  if (ping.ms < 150) return "#22c55e"; // bright green (fast)
+  if (ping.ms < 300) return "#eab308"; // yellow (moderate)
+  if (ping.ms < 500) return "#f97316"; // orange (slow)
+  return "#ef4444"; // red (very slow)
+}
+
+async function fetchWithTimeout(url, opts, timeoutMs) {
+  var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  var timer = ctrl ? setTimeout(function() { ctrl.abort(); }, timeoutMs) : null;
+  try {
+    var finalOpts = Object.assign({}, opts || {});
+    if (ctrl) finalOpts.signal = ctrl.signal;
+    return await fetch(url, finalOpts);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function measureGooglePing() {
+  var base = "https://www.google.com/generate_204?_t=";
+  var opts = { mode: "no-cors", cache: "no-store" };
+  try {
+    // 1st request warms TLS/connection; 2nd measures actual HTTP RTT
+    var t0 = performance.now();
+    await fetchWithTimeout(base + Date.now(), opts, 4500);
+    var cold = Math.round(performance.now() - t0);
+    try {
+      var t1 = performance.now();
+      await fetchWithTimeout(base + (Date.now() + 1), opts, 4500);
+      var warm = Math.round(performance.now() - t1);
+      return { ok: true, ms: Math.min(cold, warm) };
+    } catch (e2) {
+      return { ok: true, ms: cold };
+    }
+  } catch (e) {
+    return { ok: false, ms: null };
+  }
+}
+
+function formatClock(ts) {
+  if (!ts) return "";
+  var d = new Date(ts);
+  var hh = String(d.getHours()).padStart(2, "0");
+  var mm = String(d.getMinutes()).padStart(2, "0");
+  return hh + ":" + mm;
+}
+
 function accentForCode(code) {
   if (code === "SG") return "#10b981"; // emerald
   if (code === "US") return "#3b82f6"; // blue
@@ -153,21 +208,82 @@ function renderTouchbarSvg(data, s) {
     "</svg>";
 }
 
-function renderKeySvg(data, s) {
+function googleIconSvg(x, y, size) {
+  var s = size / 24;
+  return '<g transform="translate(' + x + ',' + y + ') scale(' + s.toFixed(4) + ')">' +
+    '<path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.25 2.69 1.28 6.61l3.99 3.1C6.21 6.86 8.87 4.75 12 4.75z"/>' +
+    '<path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58l3.76 2.91c2.2-2.03 3.66-5.02 3.66-8.73z"/>' +
+    '<path fill="#FBBC05" d="M5.27 14.29c-.25-.74-.39-1.53-.39-2.29s.14-1.55.39-2.29l-3.99-3.1C.46 8.23 0 10.06 0 12s.46 3.77 1.28 5.39l3.99-3.1z"/>' +
+    '<path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.76-2.91c-1.08.72-2.45 1.16-4.17 1.16-3.13 0-5.79-2.11-6.73-4.96l-3.99 3.1C3.25 21.31 7.31 24 12 24z"/>' +
+    '</g>';
+}
+
+function renderKeySvg(data, s, ping) {
   var accent = accentForCode(data.code);
   var scale = s.fontSize === "xl" ? 1.15 : s.fontSize === "medium" ? 0.88 : 1.0;
   var mainSize = Math.round((data.country.length > 9 ? 18 : 22) * scale);
   var subText = (s.showRegion && data.sub) ? data.sub : (s.showOrg && data.org ? data.org.slice(0, 14) : "");
   var ipText = s.showIp ? data.ip : "";
+  var showPing = !!s.showPing;
+  var pColor = pingColor(ping);
+  var pText = (ping && ping.ok && ping.ms != null) ? (ping.ms + "ms") : "OFF";
+  var borderColor = (showPing && ping && !ping.ok) ? "#ef4444" : accent;
+
+  var headerSvg;
+  if (showPing) {
+    headerSvg =
+      '<rect x="10" y="13" width="44" height="30" rx="9" fill="' + accent + '" fill-opacity="0.24"/>' +
+      '<text x="32" y="34" text-anchor="middle" fill="' + accent + '" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="17" font-weight="900">' + esc(data.code) + "</text>" +
+      '<rect x="58" y="13" width="76" height="30" rx="9" fill="' + pColor + '" fill-opacity="0.20"/>' +
+      googleIconSvg(63, 21, 14) +
+      '<text x="105" y="33" text-anchor="middle" fill="' + pColor + '" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="13.5" font-weight="800">' + esc(pText) + "</text>";
+  } else {
+    headerSvg =
+      '<rect x="42" y="14" width="60" height="32" rx="10" fill="' + accent + '" fill-opacity="0.24"/>' +
+      '<text x="72" y="37" text-anchor="middle" fill="' + accent + '" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="20" font-weight="900">' + esc(data.code) + "</text>";
+  }
 
   return '<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">' +
     '<rect width="144" height="144" rx="18" fill="#0f172a"/>' +
-    '<rect x="3" y="3" width="138" height="138" rx="15" fill="none" stroke="' + accent + '" stroke-width="3" stroke-opacity="0.85"/>' +
-    '<rect x="42" y="14" width="60" height="32" rx="10" fill="' + accent + '" fill-opacity="0.24"/>' +
-    '<text x="72" y="37" text-anchor="middle" fill="' + accent + '" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="20" font-weight="900">' + esc(data.code) + "</text>" +
-    '<text x="72" y="80" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="' + mainSize + '" font-weight="800">' + esc(data.country) + "</text>" +
-    (subText ? '<text x="72" y="104" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="14" font-weight="600">' + esc(subText.slice(0, 15)) + "</text>" : "") +
-    (ipText ? '<text x="72" y="128" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="11">' + esc(ipText) + "</text>" : "") +
+    '<rect x="3" y="3" width="138" height="138" rx="15" fill="none" stroke="' + borderColor + '" stroke-width="3" stroke-opacity="0.88"/>' +
+    headerSvg +
+    '<text x="72" y="79" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="' + mainSize + '" font-weight="800">' + esc(data.country) + "</text>" +
+    (subText ? '<text x="72" y="103" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="14" font-weight="600">' + esc(subText.slice(0, 15)) + "</text>" : "") +
+    (ipText ? '<text x="72" y="127" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="11">' + esc(ipText) + "</text>" : "") +
+    "</svg>";
+}
+
+function renderPingTouchbarSvg(ping, updatedAt) {
+  var ok = ping && ping.ok && ping.ms != null;
+  var color = pingColor(ping);
+  var bg = ok ? "#0f172a" : "#1f1215";
+  var valText = ok ? (ping.ms + " ms") : "OFFLINE";
+  var valSize = ok ? 44 : 34;
+  var subText = updatedAt ? ("HTTP · " + formatClock(updatedAt)) : "HTTP Delay";
+
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="284" height="132" viewBox="0 0 284 132">' +
+    '<rect width="284" height="132" rx="18" fill="' + bg + '"/>' +
+    '<rect x="3" y="3" width="278" height="126" rx="15" fill="none" stroke="' + color + '" stroke-width="4" stroke-opacity="0.9"/>' +
+    '<rect x="14" y="24" width="64" height="84" rx="14" fill="#ffffff" fill-opacity="0.08"/>' +
+    googleIconSvg(26, 46, 40) +
+    '<text x="176" y="76" text-anchor="middle" fill="' + color + '" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="' + valSize + '" font-weight="900">' + esc(valText) + "</text>" +
+    '<text x="176" y="108" text-anchor="middle" fill="#94a3b8" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="18" font-weight="600">' + esc(subText) + "</text>" +
+    "</svg>";
+}
+
+function renderPingKeySvg(ping, updatedAt) {
+  var ok = ping && ping.ok && ping.ms != null;
+  var color = pingColor(ping);
+  var bg = ok ? "#0f172a" : "#1f1215";
+  var valText = ok ? (ping.ms + "ms") : "OFF";
+  var subText = updatedAt ? ("HTTP " + formatClock(updatedAt)) : "HTTP 15m";
+
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">' +
+    '<rect width="144" height="144" rx="18" fill="' + bg + '"/>' +
+    '<rect x="3" y="3" width="138" height="138" rx="15" fill="none" stroke="' + color + '" stroke-width="3.5" stroke-opacity="0.9"/>' +
+    googleIconSvg(56, 16, 32) +
+    '<text x="72" y="92" text-anchor="middle" fill="' + color + '" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="' + (ok ? 30 : 28) + '" font-weight="900">' + esc(valText) + "</text>" +
+    '<text x="72" y="122" text-anchor="middle" fill="#94a3b8" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="13" font-weight="600">' + esc(subText) + "</text>" +
     "</svg>";
 }
 
@@ -186,16 +302,66 @@ function renderErrorSvg(layout, msg) {
     "</svg>";
 }
 
-function updateContext(context) {
+function renderLoadingSvg(layout) {
+  if (layout === "touchbar") {
+    return '<svg xmlns="http://www.w3.org/2000/svg" width="284" height="132" viewBox="0 0 284 132">' +
+      '<rect width="284" height="132" rx="18" fill="#0f172a"/>' +
+      '<rect x="3" y="3" width="278" height="126" rx="15" fill="none" stroke="#38bdf8" stroke-width="4" stroke-opacity="0.95"/>' +
+      '<text x="142" y="76" text-anchor="middle" fill="#38bdf8" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="26" font-weight="800">Refreshing...</text>' +
+      "</svg>";
+  }
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">' +
+    '<rect width="144" height="144" rx="18" fill="#0f172a"/>' +
+    '<rect x="3" y="3" width="138" height="138" rx="15" fill="none" stroke="#38bdf8" stroke-width="3" stroke-opacity="0.95"/>' +
+    '<text x="72" y="78" text-anchor="middle" fill="#38bdf8" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="16" font-weight="800">Refreshing...</text>' +
+    "</svg>";
+}
+
+function updateContext(context, showLoading) {
   var inst = instances[context];
   if (!inst) return;
   var s = inst.settings;
-  fetchLocation().then(function(data) {
-    inst.lastData = data;
-    var svg = s.layout === "key" ? renderKeySvg(data, s) : renderTouchbarSvg(data, s);
-    setImage(context, svg);
-  }).catch(function() {
-    setImage(context, renderErrorSvg(s.layout, "IP Offline"));
+  if (showLoading) {
+    setImage(context, renderLoadingSvg(s.layout));
+  }
+  if (inst.action === "com.mira.ip.ping") {
+    measureGooglePing().then(function(ping) {
+      inst.lastPing = ping;
+      inst.updatedAt = Date.now();
+      var svg = s.layout === "key"
+        ? renderPingKeySvg(ping, inst.updatedAt)
+        : renderPingTouchbarSvg(ping, inst.updatedAt);
+      setImage(context, svg);
+    });
+    return;
+  }
+
+  var pingPromise = s.showPing ? measureGooglePing() : Promise.resolve(null);
+  Promise.all([
+    fetchLocation().then(function(d) { return { ok: true, data: d }; }).catch(function() { return { ok: false, data: null }; }),
+    pingPromise
+  ]).then(function(results) {
+    var locRes = results[0];
+    var ping = results[1];
+    inst.lastPing = ping;
+    if (locRes.ok && locRes.data) {
+      inst.lastData = locRes.data;
+      var svg = s.layout === "key"
+        ? renderKeySvg(locRes.data, s, ping)
+        : renderTouchbarSvg(locRes.data, s);
+      setImage(context, svg);
+    } else {
+      setImage(context, renderErrorSvg(s.layout, "IP Offline"));
+    }
+  });
+}
+
+function refreshContextsByAction(action) {
+  Object.keys(instances).forEach(function(ctx) {
+    if (instances[ctx] && instances[ctx].action === action) {
+      updateContext(ctx, true);
+      scheduleContext(ctx);
+    }
   });
 }
 
@@ -203,9 +369,10 @@ function scheduleContext(context) {
   var inst = instances[context];
   if (!inst) return;
   if (inst.timer) clearInterval(inst.timer);
-  var sec = Math.max(10, parseInt(inst.settings.refreshSec, 10) || 30);
+  var defaultSec = inst.action === "com.mira.ip.ping" ? 900 : 30;
+  var sec = Math.max(10, parseInt(inst.settings.refreshSec, 10) || defaultSec);
   inst.timer = setInterval(function() {
-    updateContext(context);
+    updateContext(context, false);
   }, sec * 1000);
 }
 
@@ -221,14 +388,23 @@ function connectElgatoStreamDeckSocket(inPort, inPluginUUID, inRegisterEvent, in
     var msg;
     try { msg = JSON.parse(evt.data); } catch (e) { return; }
     var event = msg.event;
+    var action = msg.action || (instances[msg.context] && instances[msg.context].action) || "com.mira.ip.location";
     var context = msg.context;
     var rawSettings = (msg.payload && msg.payload.settings) ? msg.payload.settings : {};
 
     if (event === "willAppear" || event === "didReceiveSettings") {
-      var merged = Object.assign({}, DEFAULT_SETTINGS, rawSettings);
-      if (!instances[context]) instances[context] = { settings: merged, timer: null, lastData: null };
-      else instances[context].settings = merged;
-      updateContext(context);
+      var defaults = action === "com.mira.ip.ping" ? DEFAULT_PING_SETTINGS : DEFAULT_SETTINGS;
+      var merged = Object.assign({}, defaults, rawSettings);
+      if (action === "com.mira.ip.location" && merged.layout === "key" && rawSettings.showPing === undefined) {
+        merged.showPing = true;
+      }
+      if (!instances[context]) {
+        instances[context] = { action: action, settings: merged, timer: null, lastData: null, lastPing: null, updatedAt: 0 };
+      } else {
+        instances[context].action = action;
+        instances[context].settings = merged;
+      }
+      updateContext(context, false);
       scheduleContext(context);
     } else if (event === "willDisappear") {
       if (instances[context] && instances[context].timer) {
@@ -236,7 +412,11 @@ function connectElgatoStreamDeckSocket(inPort, inPluginUUID, inRegisterEvent, in
       }
       delete instances[context];
     } else if (event === "keyUp" || event === "touchTap" || event === "dialUp") {
-      updateContext(context);
+      if (action === "com.mira.ip.ping") {
+        refreshContextsByAction("com.mira.ip.ping");
+      } else {
+        refreshContextsByAction("com.mira.ip.location");
+      }
     }
   };
 

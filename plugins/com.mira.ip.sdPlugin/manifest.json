@@ -27,8 +27,22 @@
       "UUID": "com.mira.ip.location",
       "Name": "IP & Location",
       "Icon": "imgs/action",
-      "Tooltip": "Shows current exit IP country, city/region, and optional IP/ASN. Auto-refreshes and works on macOS & Windows.",
+      "Tooltip": "Shows current exit IP country, city/region, optional IP/ASN, and Google ping. Auto-refreshes and works on macOS & Windows.",
       "PropertyInspectorPath": "ui/settings.html",
+      "Controllers": ["Keypad", "Information", "Encoder"],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/action",
+          "TitleAlignment": "middle"
+        }
+      ]
+    },
+    {
+      "UUID": "com.mira.ip.ping",
+      "Name": "Google Ping",
+      "Icon": "imgs/action",
+      "Tooltip": "Shows HTTP/TLS latency to Google (generate_204). Auto-refreshes every 15 minutes; tap/press to refresh immediately.",
       "Controllers": ["Keypad", "Information", "Encoder"],
       "UserTitleEnabled": false,
       "States": [

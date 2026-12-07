@@ -8,21 +8,54 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
 import zipfile
 
+IS_WIN = sys.platform == "win32"
 HOME = os.path.expanduser("~")
-SD_ROOT = os.path.join(HOME, "Library", "Application Support", "HotSpot", "StreamDock")
+if IS_WIN:
+    _appdata = os.environ.get("APPDATA") or os.path.join(HOME, "AppData", "Roaming")
+    SD_ROOT = os.path.join(_appdata, "HotSpot", "StreamDock")
+    CONFIG_FILE = os.path.join(SD_ROOT, "config", "StreamDockConfig.ini")
+else:
+    SD_ROOT = os.path.join(HOME, "Library", "Application Support", "HotSpot", "StreamDock")
+    CONFIG_FILE = os.path.join(SD_ROOT, "config", "StreamDockConfig.plist")
+
 PLUGINS_DIR = os.path.join(SD_ROOT, "plugins")
 PROFILES_DIR = os.path.join(SD_ROOT, "profiles")
-CONFIG_PLIST = os.path.join(SD_ROOT, "config", "StreamDockConfig.plist")
 LOGS_DIR = os.path.join(SD_ROOT, "logs")
 STORE_API = "http://47.106.243.57:8088/getPlugByCount?state=1&classify="
 MCP_BASE = "http://127.0.0.1:28619"
 CEF_DEBUG_URL = "http://127.0.0.1:23519/json"
+
+
+def _find_streamdock_pid():
+    if IS_WIN:
+        r = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq StreamDock.exe", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True
+        )
+        for line in r.stdout.splitlines():
+            parts = [p.strip('"') for p in line.split(",")]
+            if len(parts) >= 2 and parts[0].lower() == "streamdock.exe":
+                return parts[1]
+        return ""
+    return subprocess.run(["pgrep", "-x", "StreamDock"], capture_output=True, text=True).stdout.strip()
+
+
+def _find_streamdock_exe():
+    candidates = [
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "StreamDock", "StreamDock.exe"),
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "StreamDock", "StreamDock.exe"),
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return candidates[0]
 
 
 def mcp_call(method, params=None):
@@ -93,10 +126,11 @@ def mcp_call(method, params=None):
 
 
 def cmd_status(_args):
-    pid = subprocess.run(["pgrep", "-x", "StreamDock"], capture_output=True, text=True).stdout.strip()
-    print(f"StreamDock.app: {'RUNNING (PID ' + pid + ')' if pid else 'NOT RUNNING'}")
-    if os.path.exists(CONFIG_PLIST):
-        with open(CONFIG_PLIST, "r", encoding="utf-8", errors="replace") as f:
+    pid = _find_streamdock_pid()
+    label = "StreamDock.exe" if IS_WIN else "StreamDock.app"
+    print(f"{label}: {'RUNNING (PID ' + pid + ')' if pid else 'NOT RUNNING'}")
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, "r", encoding="utf-8", errors="replace") as f:
             txt = f.read()
         for line in txt.splitlines():
             if any(line.startswith(k) for k in ("Device=", "N4Pro\\SerialNumber=", "sdProfilePath=", "SoftVersion=")):
@@ -113,15 +147,30 @@ def cmd_status(_args):
 
 def cmd_restart(_args):
     print("Stopping StreamDock...")
-    subprocess.run(["osascript", "-e", 'tell application "StreamDock" to quit'], stderr=subprocess.DEVNULL)
-    time.sleep(2)
-    if subprocess.run(["pgrep", "-x", "StreamDock"], capture_output=True).returncode == 0:
-        subprocess.run(["killall", "StreamDock"], stderr=subprocess.DEVNULL)
-        time.sleep(1)
-    print("Launching StreamDock...")
-    subprocess.run(["open", "-a", "StreamDock"], check=True)
+    if IS_WIN:
+        subprocess.run(["taskkill", "/IM", "StreamDock.exe", "/F"], stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        time.sleep(2)
+        exe = _find_streamdock_exe()
+        workdir = os.path.dirname(exe)
+        print(f"Launching {exe}...")
+        lnk = os.path.join(tempfile.gettempdir(), "LaunchStreamDock.lnk")
+        ps = (
+            f'$w=New-Object -ComObject WScript.Shell;'
+            f'$s=$w.CreateShortcut("{lnk}");'
+            f'$s.TargetPath="{exe}";$s.WorkingDirectory="{workdir}";$s.WindowStyle=1;$s.Save()'
+        )
+        subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(["explorer.exe", lnk])
+    else:
+        subprocess.run(["osascript", "-e", 'tell application "StreamDock" to quit'], stderr=subprocess.DEVNULL)
+        time.sleep(2)
+        if subprocess.run(["pgrep", "-x", "StreamDock"], capture_output=True).returncode == 0:
+            subprocess.run(["killall", "StreamDock"], stderr=subprocess.DEVNULL)
+            time.sleep(1)
+        print("Launching StreamDock...")
+        subprocess.run(["open", "-a", "StreamDock"], check=True)
     time.sleep(4)
-    pid = subprocess.run(["pgrep", "-x", "StreamDock"], capture_output=True, text=True).stdout.strip()
+    pid = _find_streamdock_pid()
     print(f"StreamDock running (PID {pid or '?'})")
 
 
@@ -130,7 +179,7 @@ def cmd_logs(args):
         print("No logs directory found.")
         return
     logs = sorted(
-        [os.path.join(LOGS_DIR, f) for f in os.listdir(LOGS_DIR) if f.endswith(".txt")],
+        [os.path.join(LOGS_DIR, f) for f in os.listdir(LOGS_DIR) if f.endswith(".txt") or f.endswith(".log")],
         key=os.path.getmtime,
         reverse=True,
     )
@@ -139,7 +188,23 @@ def cmd_logs(args):
         return
     latest = logs[0]
     print(f"=== {latest} ===")
-    if args.follow:
+    if IS_WIN:
+        with open(latest, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+            for line in lines[-args.lines :]:
+                sys.stdout.write(line)
+            if args.follow:
+                try:
+                    while True:
+                        line = f.readline()
+                        if line:
+                            sys.stdout.write(line)
+                            sys.stdout.flush()
+                        else:
+                            time.sleep(0.3)
+                except KeyboardInterrupt:
+                    pass
+    elif args.follow:
         subprocess.run(["tail", "-n", str(args.lines), "-f", latest])
     else:
         subprocess.run(["tail", "-n", str(args.lines), latest])
@@ -150,7 +215,7 @@ def cmd_plugins(args):
         full = os.path.join(PLUGINS_DIR, p)
         if not p.endswith(".sdPlugin") or not os.path.isdir(full):
             continue
-        is_link = " [symlink -> " + os.readlink(full) + "]" if os.path.islink(full) else ""
+        is_link = " [link -> " + os.readlink(full) + "]" if os.path.islink(full) else ""
         mf = os.path.join(full, "manifest.json")
         name, ver, cp, actions = "?", "?", "?", []
         if os.path.exists(mf):
@@ -159,7 +224,7 @@ def cmd_plugins(args):
                     d = json.load(f)
                 name = d.get("Name", "?")
                 ver = d.get("Version", "?")
-                cp = d.get("CodePathMac") or d.get("CodePath") or ""
+                cp = (d.get("CodePathWin") if IS_WIN else d.get("CodePathMac")) or d.get("CodePath") or ""
                 actions = [a.get("Name", a.get("UUID", "?")) for a in d.get("Actions", [])]
             except Exception:
                 pass
@@ -178,12 +243,25 @@ def cmd_install(args):
         if os.path.islink(dest):
             os.unlink(dest)
         elif args.force:
-            shutil.rmtree(dest)
+            if IS_WIN and os.path.isdir(dest):
+                # Handle junctions safely without deleting target contents
+                r = subprocess.run(["cmd", "/c", "rmdir", dest], capture_output=True)
+                if r.returncode != 0:
+                    shutil.rmtree(dest)
+            else:
+                shutil.rmtree(dest)
         else:
             sys.exit(f"Error: {dest} already exists (use --force to replace)")
     if args.copy:
         shutil.copytree(src, dest)
         print(f"Copied {src} -> {dest}")
+    elif IS_WIN:
+        r = subprocess.run(["cmd", "/c", "mklink", "/J", dest, src], capture_output=True, text=True)
+        if r.returncode == 0:
+            print(f"Junctioned {dest} -> {src}")
+        else:
+            shutil.copytree(src, dest)
+            print(f"Copied {src} -> {dest}")
     else:
         os.symlink(src, dest)
         print(f"Symlinked {dest} -> {src}")
@@ -198,6 +276,10 @@ def cmd_uninstall(args):
         sys.exit(f"Not found: {dest}")
     if os.path.islink(dest):
         os.unlink(dest)
+    elif IS_WIN and os.path.isdir(dest):
+        r = subprocess.run(["cmd", "/c", "rmdir", dest], capture_output=True)
+        if r.returncode != 0:
+            shutil.rmtree(dest)
     else:
         shutil.rmtree(dest)
     print(f"Removed {dest}")
@@ -254,7 +336,7 @@ def cmd_store_install(args):
     if not url:
         sys.exit("Plugin has no download URL")
     encoded_url = urllib.parse.quote(url, safe=":/?=&%")
-    tmp_zip = os.path.join("/tmp", f"mira_store_{args.id}.zip")
+    tmp_zip = os.path.join(tempfile.gettempdir(), f"mira_store_{args.id}.zip")
     print(f"Downloading {target.get('title')} from {encoded_url}...")
     urllib.request.urlretrieve(encoded_url, tmp_zip)
     with zipfile.ZipFile(tmp_zip, "r") as zf:

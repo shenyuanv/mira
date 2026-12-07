@@ -6,7 +6,24 @@ const os = require("os");
 const path = require("path");
 const WebSocket = require("ws");
 
-const AGY_BIN = process.env.AGY_BIN || path.join(os.homedir(), ".local", "bin", "agy");
+const IS_WIN = process.platform === "win32";
+
+function resolveAgyBin() {
+  if (process.env.AGY_BIN) return process.env.AGY_BIN;
+  if (IS_WIN) {
+    const candidates = [
+      path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "agy", "bin", "agy.exe"),
+      path.join(os.homedir(), ".local", "bin", "agy.exe"),
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return "agy.exe";
+  }
+  return path.join(os.homedir(), ".local", "bin", "agy");
+}
+
+const AGY_BIN = resolveAgyBin();
 const PRESENCE_DIR = path.join(os.homedir(), ".gemini", "antigravity-cli", "presence");
 const POLL_MS = 4000;
 const QUOTA_POLL_MS = 60000;
@@ -51,6 +68,7 @@ let ws = null;
 let pollTimer = null;
 let quotaTimer = null;
 let quotaInFlight = false;
+let quotaRefreshing = false;
 
 function send(obj) {
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -116,14 +134,45 @@ function relTime(dateStr) {
 
 function execAsync(cmd, cmdArgs, timeout = 3500) {
   return new Promise((resolve) => {
-    execFile(cmd, cmdArgs, { timeout, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
-      resolve({ err, stdout: stdout || "" });
-    });
+    execFile(
+      cmd,
+      cmdArgs,
+      {
+        timeout,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+        env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+      },
+      (err, stdout) => {
+        resolve({ err, stdout: stdout || "" });
+      }
+    );
   });
 }
 
 function detectHostApp(pid, procByPid) {
-  let cur = pid;
+  if (IS_WIN) {
+    let cur = String(pid);
+    let shellFallback = null;
+    for (let i = 0; i < 12 && cur && cur !== "1" && cur !== "0"; i++) {
+      const info = procByPid.get(cur);
+      if (!info) break;
+      const c = (info.name ? `${info.name} ${info.cmd}` : info.cmd).toLowerCase();
+      if (c.includes("windowsterminal")) return { app: "WinTerm", hostPid: cur };
+      if (c.includes("wezterm")) return { app: "WezTerm", hostPid: cur };
+      if (c.includes("rex.exe") || c.includes("\\rex\\")) return { app: "Rex", hostPid: cur };
+      if (c.includes("code.exe")) return { app: "VSCode", hostPid: cur };
+      if (c.includes("warp")) return { app: "Warp", hostPid: cur };
+      if (c.includes("alacritty")) return { app: "Alacritty", hostPid: cur };
+      if (!shellFallback && (c.includes("pwsh.exe") || c.includes("powershell.exe"))) {
+        shellFallback = { app: "PowerShell", hostPid: cur };
+      }
+      cur = String(info.ppid);
+    }
+    return shellFallback || { app: "WinTerm", hostPid: String(pid) };
+  }
+
+  let cur = String(pid);
   for (let i = 0; i < 8 && cur && cur !== "1"; i++) {
     const info = procByPid.get(cur);
     if (!info) break;
@@ -134,71 +183,134 @@ function detectHostApp(pid, procByPid) {
     if (c.includes("ghostty")) return "Ghostty";
     if (c.includes("warp")) return "Warp";
     if (c.includes("wezterm")) return "WezTerm";
-    cur = info.ppid;
+    cur = String(info.ppid);
   }
   return "iTerm2";
 }
 
-async function pollAgents() {
-  let lockFiles = [];
-  try {
-    lockFiles = fs.readdirSync(PRESENCE_DIR)
-      .filter((f) => f.endsWith(".lock"))
-      .map((f) => path.join(PRESENCE_DIR, f));
-  } catch {}
-
-  const [convRes, psRes, lsofRes] = await Promise.all([
-    execAsync(AGY_BIN, ["conversations", "list", "--limit", "30"], 3500),
-    execAsync("/bin/ps", ["-eo", "pid,ppid,pcpu,tty,args"], 2500),
-    lockFiles.length > 0
-      ? execAsync("/usr/sbin/lsof", ["-F", "pn", ...lockFiles], 2500)
-      : Promise.resolve({ err: null, stdout: "" }),
-  ]);
-
+async function pollProcessesWin() {
+  const psCmd =
+    "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress";
+  const res = await execAsync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psCmd],
+    4000
+  );
   const procByPid = new Map();
   const processes = [];
-  if (!psRes.err && psRes.stdout) {
-    for (const line of psRes.stdout.split(/\r?\n/)) {
-      const m = line.trim().match(/^(\d+)\s+(\d+)\s+([0-9.]+)\s+(\S+)\s+(.*)$/);
-      if (!m) continue;
-      const [, pid, ppid, cpuStr, tty, cmd] = m;
-      const cpu = parseFloat(cpuStr) || 0;
-      procByPid.set(pid, { pid, ppid, cpu, tty, cmd });
+  if (!res.err && res.stdout) {
+    try {
+      const parsed = JSON.parse(res.stdout);
+      const list = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+      for (const p of list) {
+        const pid = String(p.ProcessId || "");
+        const ppid = String(p.ParentProcessId || "");
+        const name = String(p.Name || "");
+        const cmd = String(p.CommandLine || name);
+        if (!pid) continue;
+        procByPid.set(pid, { pid, ppid, cpu: 0, tty: "", name, cmd });
 
-      const lower = cmd.toLowerCase();
-      if (
-        (/\bagy\b/.test(lower) && !lower.includes("conversations list")) ||
-        /\bcodex\b/.test(lower) ||
-        /\bclaude\b/.test(lower)
-      ) {
-        if (lower.includes("codexbar") || lower.includes("extension-host") || lower.includes("com.mira.agents")) {
-          continue;
+        const lowerName = name.toLowerCase();
+        const lowerCmd = cmd.toLowerCase();
+        const isAgy = lowerName === "agy.exe" || /\bagy(\.exe)?\b/.test(lowerCmd);
+        const isCodex = lowerName === "codex.exe" || /\bcodex(\.exe)?\b/.test(lowerCmd);
+        const isClaude = lowerName === "claude.exe" || /\bclaude(\.exe)?\b/.test(lowerCmd);
+
+        if (isAgy || isCodex || isClaude) {
+          if (
+            lowerCmd.includes("conversations list") ||
+            lowerCmd.includes("--bg-updater") ||
+            lowerCmd.includes("/usage") ||
+            lowerCmd.includes("codexbar") ||
+            lowerCmd.includes("extension-host") ||
+            lowerCmd.includes("com.mira.agents")
+          ) {
+            continue;
+          }
+          const kind = isAgy ? "agy" : isCodex ? "codex" : "claude";
+          processes.push({ pid, ppid, cpu: 0, tty: "", kind, cmd });
         }
-        const kind = /\bagy\b/.test(lower) ? "agy" : /\bcodex\b/.test(lower) ? "codex" : "claude";
-        processes.push({ pid, ppid, cpu, tty, kind, cmd });
       }
-    }
+    } catch {}
+  }
+  return { procByPid, processes };
+}
+
+async function pollAgents() {
+  let lockFiles = [];
+  if (!IS_WIN) {
+    try {
+      lockFiles = fs.readdirSync(PRESENCE_DIR)
+        .filter((f) => f.endsWith(".lock"))
+        .map((f) => path.join(PRESENCE_DIR, f));
+    } catch {}
   }
 
-  // Parse lsof -F pn output: p<pid> followed by n<path/to/uuid.lock>
+  let convRes;
+  let procByPid = new Map();
+  let processes = [];
   const convToProc = new Map();
-  if (lsofRes.stdout) {
-    let curPid = null;
-    for (const line of lsofRes.stdout.split(/\r?\n/)) {
-      if (line.startsWith("p")) {
-        curPid = line.slice(1).trim();
-      } else if (line.startsWith("n") && curPid) {
-        const m = line.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i);
-        if (m) {
-          const convId = m[1].toLowerCase();
-          const pInfo = procByPid.get(curPid);
-          if (pInfo) {
-            convToProc.set(convId, {
-              pid: curPid,
-              tty: pInfo.tty,
-              cpu: pInfo.cpu,
-              hostApp: detectHostApp(curPid, procByPid),
-            });
+
+  if (IS_WIN) {
+    const [cRes, winProcs] = await Promise.all([
+      execAsync(AGY_BIN, ["conversations", "list", "--limit", "30"], 4000),
+      pollProcessesWin(),
+    ]);
+    convRes = cRes;
+    procByPid = winProcs.procByPid;
+    processes = winProcs.processes;
+  } else {
+    const [cRes, psRes, lsofRes] = await Promise.all([
+      execAsync(AGY_BIN, ["conversations", "list", "--limit", "30"], 3500),
+      execAsync("/bin/ps", ["-eo", "pid,ppid,pcpu,tty,args"], 2500),
+      lockFiles.length > 0
+        ? execAsync("/usr/sbin/lsof", ["-F", "pn", ...lockFiles], 2500)
+        : Promise.resolve({ err: null, stdout: "" }),
+    ]);
+    convRes = cRes;
+
+    if (!psRes.err && psRes.stdout) {
+      for (const line of psRes.stdout.split(/\r?\n/)) {
+        const m = line.trim().match(/^(\d+)\s+(\d+)\s+([0-9.]+)\s+(\S+)\s+(.*)$/);
+        if (!m) continue;
+        const [, pid, ppid, cpuStr, tty, cmd] = m;
+        const cpu = parseFloat(cpuStr) || 0;
+        procByPid.set(pid, { pid, ppid, cpu, tty, cmd });
+
+        const lower = cmd.toLowerCase();
+        if (
+          (/\bagy\b/.test(lower) && !lower.includes("conversations list") && !lower.includes("--bg-updater")) ||
+          /\bcodex\b/.test(lower) ||
+          /\bclaude\b/.test(lower)
+        ) {
+          if (lower.includes("codexbar") || lower.includes("extension-host") || lower.includes("com.mira.agents")) {
+            continue;
+          }
+          const kind = /\bagy\b/.test(lower) ? "agy" : /\bcodex\b/.test(lower) ? "codex" : "claude";
+          processes.push({ pid, ppid, cpu, tty, kind, cmd });
+        }
+      }
+    }
+
+    // Parse lsof -F pn output: p<pid> followed by n<path/to/uuid.lock>
+    if (lsofRes.stdout) {
+      let curPid = null;
+      for (const line of lsofRes.stdout.split(/\r?\n/)) {
+        if (line.startsWith("p")) {
+          curPid = line.slice(1).trim();
+        } else if (line.startsWith("n") && curPid) {
+          const m = line.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i);
+          if (m) {
+            const convId = m[1].toLowerCase();
+            const pInfo = procByPid.get(curPid);
+            if (pInfo) {
+              convToProc.set(convId, {
+                pid: curPid,
+                tty: pInfo.tty,
+                cpu: pInfo.cpu,
+                hostApp: detectHostApp(curPid, procByPid),
+              });
+            }
           }
         }
       }
@@ -238,8 +350,39 @@ async function pollAgents() {
     return b.modTs - a.modTs;
   });
 
+  // On Windows, associate active agy conversations with interactive agy.exe processes
+  if (IS_WIN) {
+    const agyProcs = processes.filter((p) => p.kind === "agy");
+    const activeConvs = conversations.filter((c) => c.status === "active");
+    const usedPids = new Set();
+
+    // First pass: exact UUID match in command line (e.g. --resume <uuid>)
+    for (const c of activeConvs) {
+      const hit = agyProcs.find((p) => !usedPids.has(p.pid) && p.cmd.toLowerCase().includes(c.id));
+      if (hit) {
+        usedPids.add(hit.pid);
+        const host = detectHostApp(hit.pid, procByPid);
+        c.proc = { pid: hit.pid, hostPid: host.hostPid, tty: "", cpu: 0, hostApp: host.app };
+        convToProc.set(c.id, c.proc);
+      }
+    }
+    // Second pass: assign remaining active conversations to remaining agy processes
+    let pIdx = 0;
+    const remainingProcs = agyProcs.filter((p) => !usedPids.has(p.pid));
+    for (const c of activeConvs) {
+      if (!c.proc && pIdx < remainingProcs.length) {
+        const hit = remainingProcs[pIdx++];
+        const host = detectHostApp(hit.pid, procByPid);
+        c.proc = { pid: hit.pid, hostPid: host.hostPid, tty: "", cpu: 0, hostApp: host.app };
+        convToProc.set(c.id, c.proc);
+      }
+    }
+  }
+
   const activeCount = conversations.filter((c) => c.status === "active").length;
-  const busyCount = processes.filter((p) => p.cpu >= 5.0).length;
+  const busyCount = IS_WIN
+    ? conversations.filter((c) => c.isLive).length
+    : processes.filter((p) => p.cpu >= 5.0).length;
 
   latestState = {
     conversations,
@@ -266,9 +409,13 @@ function formatResetUntil(iso) {
   return `${days}d ${hrs % 24}h`;
 }
 
-async function pollQuota() {
+async function pollQuota(manual = false) {
   if (quotaInFlight) return;
   quotaInFlight = true;
+  if (manual) {
+    quotaRefreshing = true;
+    renderAll();
+  }
   try {
     const res = await execAsync(AGY_BIN, ["--print", "/usage", "--output-format", "json"], 12000);
     if (!res.err && res.stdout) {
@@ -294,6 +441,7 @@ async function pollQuota() {
     latestQuota.error = e.message;
   } finally {
     quotaInFlight = false;
+    quotaRefreshing = false;
     renderAll();
   }
 }
@@ -328,18 +476,23 @@ function renderQuotaSvg(poolId) {
   const barH = 32;
   const fillW = pct == null ? 0 : Math.round((barW * pct) / 100);
 
-  // Secondary info (reset countdown)
+  // Secondary info (reset countdown or refreshing indicator)
   const resetStr = b ? formatResetUntil(b.resetTime) : "";
-  const subText = resetStr ? `Reset in ${resetStr}` : (latestQuota.updatedAt ? "Antigravity" : "Loading...");
+  const subText = quotaRefreshing
+    ? "Refreshing..."
+    : resetStr
+      ? `Reset in ${resetStr}`
+      : (latestQuota.updatedAt ? "Antigravity" : "Loading...");
+  const borderColor = quotaRefreshing ? "#38bdf8" : color;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="284" height="132" viewBox="0 0 284 132">
   <rect width="284" height="132" rx="18" fill="#0f172a"/>
-  <rect x="3" y="3" width="278" height="126" rx="15" fill="none" stroke="${color}" stroke-width="3.5" stroke-opacity="0.8"/>
+  <rect x="3" y="3" width="278" height="126" rx="15" fill="none" stroke="${borderColor}" stroke-width="3.5" stroke-opacity="0.85"/>
   <text x="16" y="42" fill="#e2e8f0" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="24" font-weight="800">${esc(title)}</text>
   <text x="268" y="44" text-anchor="end" fill="${color}" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="34" font-weight="900">${esc(pctText)}</text>
   <rect x="${barX}" y="${barY}" width="${barW}" height="${barH}" rx="10" fill="#1e293b" stroke="#334155" stroke-width="2"/>
   ${fillW > 0 ? `<rect x="${barX}" y="${barY}" width="${Math.max(12, fillW)}" height="${barH}" rx="10" fill="${color}"/>` : ""}
-  <text x="142" y="116" text-anchor="middle" fill="#94a3b8" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="18" font-weight="600">${esc(subText)}</text>
+  <text x="142" y="116" text-anchor="middle" fill="${quotaRefreshing ? "#38bdf8" : "#94a3b8"}" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="18" font-weight="600">${esc(subText)}</text>
 </svg>`;
 }
 
@@ -426,7 +579,107 @@ function renderAll() {
   }
 }
 
+function focusSessionWin(item) {
+  const proc = item && item.proc ? item.proc : null;
+  const targetPid = proc && (proc.hostPid || proc.pid) ? parseInt(proc.hostPid || proc.pid, 10) : 0;
+  const safePid = Number.isFinite(targetPid) ? targetPid : 0;
+  const hostApp = proc ? proc.hostApp : "WinTerm";
+  const psScript = `
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class MiraWinFocus {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+  [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+
+  public static IntPtr FindWindowForPid(uint targetPid, string preferredClass) {
+    IntPtr fallback = IntPtr.Zero;
+    IntPtr preferred = IntPtr.Zero;
+    EnumWindows((hWnd, lParam) => {
+      uint pid;
+      GetWindowThreadProcessId(hWnd, out pid);
+      if (pid != targetPid) return true;
+      if (!IsWindowVisible(hWnd)) return true;
+      var sb = new StringBuilder(128);
+      GetClassName(hWnd, sb, sb.Capacity);
+      string cls = sb.ToString();
+      if (cls == "PseudoConsoleWindow" || cls == "IME" || cls == "MSCTFIME UI" || cls == "tooltips_class32") {
+        return true;
+      }
+      if (!string.IsNullOrEmpty(preferredClass) && cls == preferredClass) {
+        preferred = hWnd;
+        return false;
+      }
+      if (fallback == IntPtr.Zero && GetWindowTextLength(hWnd) > 0) {
+        fallback = hWnd;
+      }
+      return true;
+    }, IntPtr.Zero);
+    return preferred != IntPtr.Zero ? preferred : fallback;
+  }
+
+  public static bool Focus(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return false;
+    if (IsIconic(hWnd)) ShowWindowAsync(hWnd, 9);
+    SwitchToThisWindow(hWnd, true);
+    BringWindowToTop(hWnd);
+    return SetForegroundWindow(hWnd);
+  }
+}
+"@
+$targetPid = ${safePid}
+$preferClass = "${hostApp === "WinTerm" ? "CASCADIA_HOSTING_WINDOW_CLASS" : ""}"
+$hwnd = [IntPtr]::Zero
+$resolvedPid = $targetPid
+
+if ($targetPid -gt 0) {
+  $hwnd = [MiraWinFocus]::FindWindowForPid([uint32]$targetPid, $preferClass)
+}
+if ($hwnd -eq [IntPtr]::Zero -and $preferClass -ne "") {
+  $hwnd = [MiraWinFocus]::FindWindow($preferClass, $null)
+}
+if ($hwnd -eq [IntPtr]::Zero) {
+  foreach ($name in @("WindowsTerminal", "wezterm-gui", "Rex", "Code", "Alacritty")) {
+    $cls = if ($name -eq "WindowsTerminal") { "CASCADIA_HOSTING_WINDOW_CLASS" } else { "" }
+    $procs = Get-Process -Name $name -ErrorAction SilentlyContinue
+    foreach ($p in $procs) {
+      $h = [MiraWinFocus]::FindWindowForPid([uint32]$p.Id, $cls)
+      if ($h -ne [IntPtr]::Zero) { $hwnd = $h; $resolvedPid = $p.Id; break }
+    }
+    if ($hwnd -ne [IntPtr]::Zero) { break }
+  }
+}
+$ok = $false
+if ($hwnd -ne [IntPtr]::Zero) {
+  $ok = [MiraWinFocus]::Focus($hwnd)
+}
+Write-Output ("FOCUS targetPid=" + $targetPid + " resolvedPid=" + $resolvedPid + " hwnd=" + $hwnd + " ok=" + $ok)
+`;
+  const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+  execFile(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+    { timeout: 8000, windowsHide: true },
+    () => {}
+  );
+}
+
 function focusSession(item) {
+  if (IS_WIN) {
+    focusSessionWin(item);
+    return;
+  }
   const proc = item && item.proc ? item.proc : null;
   if (proc && proc.tty && proc.tty !== "??") {
     const ttyPath = proc.tty.startsWith("/dev/") ? proc.tty : `/dev/${proc.tty}`;
@@ -526,7 +779,7 @@ function start() {
     } else if (event === "keyUp" || event === "dialUp" || event === "touchTap") {
       const info = contexts.get(context);
       if (info && info.action === "com.mira.agents.quota") {
-        pollQuota();
+        pollQuota(true);
       } else if (info && info.action === "com.mira.agents.slot") {
         const { item } = getSlotItem(info);
         focusSession(item);
