@@ -69,6 +69,20 @@
           "TitleAlignment": "middle"
         }
       ]
+    },
+    {
+      "UUID": "com.mira.agents.purifier",
+      "Name": "Air Purifier",
+      "Icon": "imgs/overview",
+      "Tooltip": "HomeHub air quality & purifier control: short press cycles mode/fan speed, long press toggles power.",
+      "Controllers": ["Keypad", "Information", "Encoder", "Knob"],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/overview",
+          "TitleAlignment": "middle"
+        }
+      ]
     }
   ]
 }

@@ -2,6 +2,8 @@
 
 const { execFile } = require("child_process");
 const fs = require("fs");
+const http = require("http");
+const https = require("https");
 const os = require("os");
 const path = require("path");
 const WebSocket = require("ws");
@@ -25,8 +27,20 @@ function resolveAgyBin() {
 
 const AGY_BIN = resolveAgyBin();
 const PRESENCE_DIR = path.join(os.homedir(), ".gemini", "antigravity-cli", "presence");
+const HOMEHUB_DEFAULT_URL = "https://homehub.shenyuanv.com";
 const POLL_MS = 4000;
 const QUOTA_POLL_MS = 60000;
+const PURIFIER_POLL_MS = 30000;
+const LONG_PRESS_MS = 600;
+
+const PURIFIER_PRESETS = [
+  { mode: "auto", label: "AUTO", payload: { power: true, mode: "auto" } },
+  { mode: "sleep", label: "SLEEP", payload: { power: true, mode: "sleep" } },
+  { mode: "manual", fanLevel: 1, label: "M1", payload: { power: true, mode: "manual", fan_level: 1 } },
+  { mode: "manual", fanLevel: 2, label: "M2", payload: { power: true, mode: "manual", fan_level: 2 } },
+  { mode: "manual", fanLevel: 3, label: "M3", payload: { power: true, mode: "manual", fan_level: 3 } },
+  { mode: "manual", fanLevel: 4, label: "M4", payload: { power: true, mode: "manual", fan_level: 4 } },
+];
 
 function parseArgs(argv) {
   const out = {};
@@ -59,16 +73,37 @@ let latestState = {
 };
 
 let latestQuota = {
-  buckets: {}, // id -> { remainingPct, resetTime, name }
+  buckets: {}, // id -> { remainingPct, resetTime, name, account }
+  account: "",
   updatedAt: 0,
+  offline: false,
+  error: null,
+};
+
+let latestPurifier = {
+  online: false,
+  power: false,
+  mode: "",
+  fanLevel: 0,
+  pm25: null,
+  studyPm25: null,
+  studyOnline: false,
+  airQuality: "",
+  filterLifePct: null,
+  fault: "none",
+  updatedAt: 0,
+  offline: false,
+  busyLabel: "",
   error: null,
 };
 
 let ws = null;
 let pollTimer = null;
 let quotaTimer = null;
+let purifierTimer = null;
 let quotaInFlight = false;
 let quotaRefreshing = false;
+let purifierInFlight = false;
 
 function send(obj) {
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -409,6 +444,108 @@ function formatResetUntil(iso) {
   return `${days}d ${hrs % 24}h`;
 }
 
+function loadHomeHubConfig() {
+  const envToken = (process.env.HOMEHUB_API_TOKEN || "").trim();
+  const envUrl = (process.env.HOMEHUB_BASE_URL || "").trim();
+  if (envToken) {
+    return {
+      baseUrl: (envUrl || HOMEHUB_DEFAULT_URL).replace(/\/+$/, ""),
+      token: envToken,
+    };
+  }
+  const candidates = [
+    path.join(os.homedir(), ".mira", "homehub.json"),
+    path.join(__dirname, "..", "homehub.local.json"),
+  ];
+  for (const cfgPath of candidates) {
+    try {
+      if (!fs.existsSync(cfgPath)) continue;
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+      if (parsed && typeof parsed.token === "string" && parsed.token.trim()) {
+        return {
+          baseUrl: String(parsed.baseUrl || HOMEHUB_DEFAULT_URL).trim().replace(/\/+$/, ""),
+          token: parsed.token.trim(),
+        };
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function requestJson(urlStr, options = {}) {
+  const { method = "GET", headers = {}, body = null, timeoutMs = 8000 } = options;
+  return new Promise((resolve, reject) => {
+    let urlObj;
+    try {
+      urlObj = new URL(urlStr);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const payloadStr = body == null ? null : JSON.stringify(body);
+    const reqHeaders = {
+      Accept: "application/json",
+      "User-Agent": "mira-agents-plugin/1.0",
+      ...headers,
+    };
+    if (payloadStr != null) {
+      reqHeaders["Content-Type"] = "application/json";
+      reqHeaders["Content-Length"] = Buffer.byteLength(payloadStr, "utf8");
+    }
+    const mod = urlObj.protocol === "http:" ? http : https;
+    const req = mod.request(
+      {
+        protocol: urlObj.protocol,
+        hostname: urlObj.hostname,
+        port: urlObj.port || (urlObj.protocol === "http:" ? 80 : 443),
+        path: `${urlObj.pathname}${urlObj.search}`,
+        method,
+        headers: reqHeaders,
+      },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          raw += chunk;
+        });
+        res.on("end", () => {
+          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+            reject(new Error(`HTTP ${res.statusCode || 0}`));
+            return;
+          }
+          try {
+            resolve(raw ? JSON.parse(raw) : {});
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error("Request timeout"));
+    });
+    req.on("error", reject);
+    if (payloadStr != null) {
+      req.write(payloadStr);
+    }
+    req.end();
+  });
+}
+
+function fetchJson(urlStr, headers = {}, timeoutMs = 8000) {
+  return requestJson(urlStr, { method: "GET", headers, timeoutMs });
+}
+
+function resetIsoFromHomeHub(resetTs, remSec) {
+  if (typeof resetTs === "number" && resetTs > 0) {
+    return new Date(resetTs * 1000).toISOString();
+  }
+  if (typeof remSec === "number" && remSec > 0) {
+    return new Date(Date.now() + remSec * 1000).toISOString();
+  }
+  return "";
+}
+
 async function pollQuota(manual = false) {
   if (quotaInFlight) return;
   quotaInFlight = true;
@@ -417,27 +554,56 @@ async function pollQuota(manual = false) {
     renderAll();
   }
   try {
-    const res = await execAsync(AGY_BIN, ["--print", "/usage", "--output-format", "json"], 12000);
-    if (!res.err && res.stdout) {
-      const jsonStart = res.stdout.indexOf("{");
-      const parsed = JSON.parse(jsonStart >= 0 ? res.stdout.slice(jsonStart) : res.stdout);
-      const groups = (parsed && parsed.command && parsed.command.data && parsed.command.data.groups) || [];
-      const buckets = {};
-      for (const g of groups) {
-        for (const b of g.buckets || []) {
-          const frac = typeof b.remaining_fraction === "number" ? b.remaining_fraction : null;
-          buckets[b.id] = {
-            remainingPct: frac === null ? null : Math.max(0, Math.min(100, Math.round(frac * 100))),
-            resetTime: b.reset_time || "",
-            name: b.name || b.id,
-          };
-        }
-      }
-      latestQuota = { buckets, updatedAt: Date.now(), error: null };
-    } else {
-      latestQuota.error = res.err ? res.err.message : "No output";
+    const cfg = loadHomeHubConfig();
+    if (!cfg) {
+      latestQuota.offline = true;
+      latestQuota.error = "No HomeHub token";
+      return;
     }
+    const data = await fetchJson(
+      `${cfg.baseUrl}/v1/quota`,
+      { Authorization: `Bearer ${cfg.token}` },
+      8000
+    );
+    const accounts = Array.isArray(data && data.accounts) ? data.accounts : [];
+    const rec = String((data && data.recommended) || "").trim();
+    const acc =
+      accounts.find((a) => a && (a.name === rec || a.email === rec)) ||
+      accounts[0] ||
+      null;
+    if (!acc) {
+      latestQuota.offline = false;
+      latestQuota.error = "No quota account";
+      return;
+    }
+    const accName = String(acc.name || rec || "").trim();
+    const clampPct = (v) =>
+      typeof v === "number" && Number.isFinite(v)
+        ? Math.max(0, Math.min(100, Math.round(v)))
+        : null;
+    const buckets = {
+      "gemini-5h": {
+        remainingPct: clampPct(acc.h5_pct),
+        resetTime: resetIsoFromHomeHub(acc.h5_reset_ts, acc.h5_rem_sec),
+        name: "Five Hour Limit Remaining",
+        account: accName,
+      },
+      "gemini-weekly": {
+        remainingPct: clampPct(acc.wk_pct),
+        resetTime: resetIsoFromHomeHub(acc.wk_reset_ts, acc.wk_rem_sec),
+        name: "Weekly Limit Remaining",
+        account: accName,
+      },
+    };
+    latestQuota = {
+      buckets,
+      account: accName,
+      updatedAt: Date.now(),
+      offline: false,
+      error: null,
+    };
   } catch (e) {
+    latestQuota.offline = true;
     latestQuota.error = e.message;
   } finally {
     quotaInFlight = false;
@@ -476,14 +642,25 @@ function renderQuotaSvg(poolId) {
   const barH = 32;
   const fillW = pct == null ? 0 : Math.round((barW * pct) / 100);
 
-  // Secondary info (reset countdown or refreshing indicator)
+  // Secondary info (account + reset countdown, offline, or refreshing indicator)
   const resetStr = b ? formatResetUntil(b.resetTime) : "";
-  const subText = quotaRefreshing
-    ? "Refreshing..."
-    : resetStr
-      ? `Reset in ${resetStr}`
-      : (latestQuota.updatedAt ? "Antigravity" : "Loading...");
-  const borderColor = quotaRefreshing ? "#38bdf8" : color;
+  const accName = (b && b.account) || latestQuota.account || "";
+  let subText;
+  if (quotaRefreshing) {
+    subText = "Refreshing...";
+  } else if (latestQuota.offline) {
+    subText = accName ? `Offline · ${accName}` : "Offline";
+  } else if (accName && resetStr) {
+    subText = `${accName} · ${resetStr}`;
+  } else if (resetStr) {
+    subText = `Reset in ${resetStr}`;
+  } else if (accName) {
+    subText = accName;
+  } else {
+    subText = latestQuota.updatedAt ? "HomeHub" : "Loading...";
+  }
+  const borderColor = quotaRefreshing ? "#38bdf8" : latestQuota.offline ? "#64748b" : color;
+  const subColor = quotaRefreshing ? "#38bdf8" : latestQuota.offline ? "#f87171" : "#94a3b8";
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="284" height="132" viewBox="0 0 284 132">
   <rect width="284" height="132" rx="18" fill="#0f172a"/>
@@ -492,7 +669,7 @@ function renderQuotaSvg(poolId) {
   <text x="268" y="44" text-anchor="end" fill="${color}" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="34" font-weight="900">${esc(pctText)}</text>
   <rect x="${barX}" y="${barY}" width="${barW}" height="${barH}" rx="10" fill="#1e293b" stroke="#334155" stroke-width="2"/>
   ${fillW > 0 ? `<rect x="${barX}" y="${barY}" width="${Math.max(12, fillW)}" height="${barH}" rx="10" fill="${color}"/>` : ""}
-  <text x="142" y="116" text-anchor="middle" fill="${quotaRefreshing ? "#38bdf8" : "#94a3b8"}" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="18" font-weight="600">${esc(subText)}</text>
+  <text x="142" y="116" text-anchor="middle" fill="${subColor}" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="18" font-weight="600">${esc(subText)}</text>
 </svg>`;
 }
 
@@ -560,6 +737,234 @@ function renderSlotSvg(item, slotIdx) {
 </svg>`;
 }
 
+function applyPurifierData(data) {
+  if (!data || typeof data !== "object") return;
+  const src = data.status && typeof data.status === "object" ? data.status : data;
+  const online = src.online !== false;
+  latestPurifier = {
+    ...latestPurifier,
+    online,
+    power: typeof src.power === "boolean" ? src.power : latestPurifier.power,
+    mode: typeof src.mode === "string" ? src.mode.toLowerCase() : latestPurifier.mode,
+    fanLevel: typeof src.fan_level === "number" ? src.fan_level : latestPurifier.fanLevel,
+    pm25: typeof src.pm25 === "number" && Number.isFinite(src.pm25) ? Math.round(src.pm25) : latestPurifier.pm25,
+    airQuality: typeof src.air_quality === "string" ? src.air_quality.toLowerCase() : latestPurifier.airQuality,
+    filterLifePct:
+      typeof src.filter_life_pct === "number" && Number.isFinite(src.filter_life_pct)
+        ? Math.round(src.filter_life_pct)
+        : latestPurifier.filterLifePct,
+    fault: typeof src.fault === "string" ? src.fault : latestPurifier.fault,
+    updatedAt: Date.now(),
+    offline: !online,
+    error: null,
+  };
+}
+
+async function fetchStudySensor(cfg) {
+  try {
+    const air = await fetchJson(
+      `${cfg.baseUrl}/v1/air`,
+      { Authorization: `Bearer ${cfg.token}` },
+      8000
+    );
+    const sensors = Array.isArray(air && air.sensors) ? air.sensors : [];
+    const study = sensors.find(
+      (s) =>
+        s &&
+        (String(s.room || "").toLowerCase() === "study" ||
+          String(s.alias || "").toLowerCase() === "air_1" ||
+          String(s.label || "").toUpperCase() === "STUDY")
+    );
+    if (
+      study &&
+      study.online === true &&
+      study.stale !== true &&
+      typeof study.pm25 === "number" &&
+      Number.isFinite(study.pm25)
+    ) {
+      latestPurifier.studyPm25 = Math.round(study.pm25);
+      latestPurifier.studyOnline = true;
+      return;
+    }
+  } catch {}
+  latestPurifier.studyOnline = false;
+  latestPurifier.studyPm25 = null;
+}
+
+async function pollPurifier() {
+  if (purifierInFlight) return;
+  purifierInFlight = true;
+  try {
+    const cfg = loadHomeHubConfig();
+    if (!cfg) {
+      latestPurifier.offline = true;
+      latestPurifier.error = "No HomeHub token";
+      return;
+    }
+    const data = await fetchJson(
+      `${cfg.baseUrl}/v1/purifier`,
+      { Authorization: `Bearer ${cfg.token}` },
+      8000
+    );
+    applyPurifierData(data);
+    if (!latestPurifier.power || latestPurifier.offline) {
+      await fetchStudySensor(cfg);
+    }
+  } catch (e) {
+    latestPurifier.offline = true;
+    latestPurifier.error = e.message;
+  } finally {
+    purifierInFlight = false;
+    renderAll();
+  }
+}
+
+function getNextPurifierPreset() {
+  if (!latestPurifier.power) {
+    return PURIFIER_PRESETS[0]; // AUTO
+  }
+  const idx = PURIFIER_PRESETS.findIndex((p) => {
+    if (p.mode !== latestPurifier.mode) return false;
+    if (p.mode === "manual") return p.fanLevel === latestPurifier.fanLevel;
+    return true;
+  });
+  return PURIFIER_PRESETS[(idx + 1) % PURIFIER_PRESETS.length];
+}
+
+async function controlPurifier(payload, busyLabel) {
+  latestPurifier.busyLabel = busyLabel || "SYNC...";
+  renderAll();
+  try {
+    const cfg = loadHomeHubConfig();
+    if (!cfg) {
+      latestPurifier.offline = true;
+      latestPurifier.error = "No HomeHub token";
+      return;
+    }
+    const res = await requestJson(`${cfg.baseUrl}/v1/purifier/control`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cfg.token}` },
+      body: payload,
+      timeoutMs: 10000,
+    });
+    if (res && typeof res === "object") {
+      applyPurifierData(res);
+    }
+    // Fetch fresh state so pm25 / mode / power are guaranteed in sync
+    const fresh = await fetchJson(
+      `${cfg.baseUrl}/v1/purifier`,
+      { Authorization: `Bearer ${cfg.token}` },
+      8000
+    );
+    applyPurifierData(fresh);
+    if (!latestPurifier.power || latestPurifier.offline) {
+      await fetchStudySensor(cfg);
+    }
+  } catch (e) {
+    latestPurifier.offline = true;
+    latestPurifier.error = e.message;
+  } finally {
+    latestPurifier.busyLabel = "";
+    renderAll();
+  }
+}
+
+function purifierModeLabel(p) {
+  if (!p.power) return "OFF";
+  if (p.mode === "auto") return "ON · AUTO";
+  if (p.mode === "sleep") return "ON · SLEEP";
+  if (p.mode === "manual") return `ON · M${p.fanLevel || 1}`;
+  return "ON";
+}
+
+function purifierAirTier(pm25) {
+  if (pm25 == null) {
+    return { level: "unknown", label: "WAIT", color: "#64748b" };
+  }
+  if (pm25 <= 35) {
+    return { level: "good", label: "FRESH", color: "#22c55e" };
+  }
+  if (pm25 <= 75) {
+    return { level: "fair", label: "FAIR", color: "#f59e0b" };
+  }
+  return { level: "poor", label: "POOR", color: "#ef4444" };
+}
+
+function renderAirIconSvg(level, color, opacity) {
+  if (level === "good") {
+    // Fresh leaf + clean breeze icon (42x42 centered around x=34, y=72)
+    return `<g opacity="${opacity}">
+    <path d="M18 85 C18 64, 34 52, 50 52 C50 69, 41 85, 22 85 Z" fill="${color}" fill-opacity="0.22" stroke="${color}" stroke-width="3" stroke-linejoin="round"/>
+    <path d="M17 88 C24 80, 34 71, 46 58" fill="none" stroke="${color}" stroke-width="2.6" stroke-linecap="round"/>
+    <path d="M14 60 Q22 55 29 59" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" opacity="0.8"/>
+  </g>`;
+  }
+  if (level === "fair") {
+    // Moderate haze / warning triangle icon
+    return `<g opacity="${opacity}">
+    <path d="M34 51 L52 84 L16 84 Z" fill="${color}" fill-opacity="0.2" stroke="${color}" stroke-width="3" stroke-linejoin="round"/>
+    <line x1="34" y1="62" x2="34" y2="73" stroke="${color}" stroke-width="3.2" stroke-linecap="round"/>
+    <circle cx="34" cy="79" r="2.2" fill="${color}"/>
+  </g>`;
+  }
+  if (level === "poor") {
+    // Severe pollution alert octagon/exclamation icon
+    return `<g opacity="${opacity}">
+    <polygon points="26,51 42,51 52,61 52,77 42,87 26,87 16,77 16,61" fill="${color}" fill-opacity="0.25" stroke="${color}" stroke-width="3" stroke-linejoin="round"/>
+    <line x1="34" y1="60" x2="34" y2="73" stroke="${color}" stroke-width="3.5" stroke-linecap="round"/>
+    <circle cx="34" cy="80" r="2.5" fill="${color}"/>
+  </g>`;
+  }
+  return `<g opacity="0.6">
+    <circle cx="34" cy="70" r="16" fill="none" stroke="${color}" stroke-width="3" stroke-dasharray="5 4"/>
+  </g>`;
+}
+
+function renderPurifierSvg() {
+  const p = latestPurifier;
+  const isBusy = Boolean(p.busyLabel);
+  const isOffline = p.offline && !isBusy;
+  const isOn = p.power && !isOffline;
+
+  // When powered off, prefer live (online & non-stale) study PTH9BW sensor;
+  // automatically fall back to purifier's own PM2.5 if study sensor is offline.
+  const useStudyFallback = !isOn && p.studyOnline && p.studyPm25 != null;
+  const displayPm25 = useStudyFallback ? p.studyPm25 : p.pm25;
+  const pmUnitLabel = useStudyFallback ? "STUDY µg" : "PM2.5 µg";
+
+  const tier = purifierAirTier(displayPm25);
+
+  const accent = isBusy ? "#38bdf8" : isOffline ? "#64748b" : tier.color;
+  const borderOpacity = isBusy ? "0.95" : isOn ? "0.9" : "0.45";
+  const iconOpacity = isOn || isBusy ? "1" : "0.55";
+
+  const pillText = isBusy ? p.busyLabel : isOffline ? "OFFLINE" : purifierModeLabel(p);
+  const pillColor = isBusy ? "#38bdf8" : isOffline ? "#f87171" : isOn ? accent : "#94a3b8";
+  const pillBg = isBusy ? "#38bdf8" : isOffline ? "#ef4444" : isOn ? accent : "#475569";
+
+  const pmText = displayPm25 == null ? "--" : String(displayPm25);
+  const pmColor = isOffline ? "#94a3b8" : isOn ? "#f8fafc" : "#cbd5e1";
+  const pmSize = pmText.length >= 3 ? 32 : 40;
+
+  const leftFooter = isOffline ? "OFFLINE" : tier.label;
+  const leftFooterColor = isOffline ? "#f87171" : tier.color;
+  const rightFooter = p.filterLifePct != null ? `FLT ${p.filterLifePct}%` : "PM2.5";
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  <rect width="144" height="144" rx="18" fill="#0f172a"/>
+  <rect x="3" y="3" width="138" height="138" rx="15" fill="none" stroke="${accent}" stroke-width="3.2" stroke-opacity="${borderOpacity}"/>
+  <rect x="12" y="11" width="120" height="24" rx="12" fill="${pillBg}" fill-opacity="0.22"/>
+  <circle cx="24" cy="23" r="4.5" fill="${pillColor}"/>
+  <text x="35" y="28" fill="${pillColor}" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="13" font-weight="800">${esc(pillText)}</text>
+  ${renderAirIconSvg(tier.level, accent, iconOpacity)}
+  <text x="130" y="82" text-anchor="end" fill="${pmColor}" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="${pmSize}" font-weight="900">${esc(pmText)}</text>
+  <text x="130" y="99" text-anchor="end" fill="#94a3b8" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="12" font-weight="700">${esc(pmUnitLabel)}</text>
+  <line x1="12" y1="110" x2="132" y2="110" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="14" y="130" fill="${leftFooterColor}" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="13" font-weight="800">${esc(leftFooter)}</text>
+  <text x="130" y="130" text-anchor="end" fill="#94a3b8" font-family="-apple-system,Segoe UI,Arial,sans-serif" font-size="12" font-weight="600">${esc(rightFooter)}</text>
+</svg>`;
+}
+
 function renderContext(context) {
   const info = contexts.get(context);
   if (!info) return;
@@ -570,6 +975,8 @@ function renderContext(context) {
     setImage(context, renderSlotSvg(item, idx));
   } else if (info.action === "com.mira.agents.quota") {
     setImage(context, renderQuotaSvg(info.settings && info.settings.pool));
+  } else if (info.action === "com.mira.agents.purifier") {
+    setImage(context, renderPurifierSvg());
   }
 }
 
@@ -748,11 +1155,15 @@ function start() {
     send({ event: registerEvent, uuid: pluginUUID });
     pollAgents();
     pollQuota();
+    pollPurifier();
     if (!pollTimer) {
       pollTimer = setInterval(pollAgents, POLL_MS);
     }
     if (!quotaTimer) {
       quotaTimer = setInterval(pollQuota, QUOTA_POLL_MS);
+    }
+    if (!purifierTimer) {
+      purifierTimer = setInterval(pollPurifier, PURIFIER_POLL_MS);
     }
   });
 
@@ -767,18 +1178,50 @@ function start() {
     const settings = (payload && payload.settings) || {};
 
     if (event === "willAppear") {
-      contexts.set(context, { action, settings, scrollOffset: 0 });
+      contexts.set(context, { action, settings, scrollOffset: 0, pressTimer: null, longPressFired: false });
       renderContext(context);
-      pollAgents();
+      if (action === "com.mira.agents.purifier") {
+        pollPurifier();
+      } else {
+        pollAgents();
+      }
     } else if (event === "willDisappear") {
+      const prev = contexts.get(context);
+      if (prev && prev.pressTimer) clearTimeout(prev.pressTimer);
       contexts.delete(context);
     } else if (event === "didReceiveSettings") {
-      const prev = contexts.get(context) || { action, scrollOffset: 0 };
-      contexts.set(context, { action: action || prev.action, settings, scrollOffset: 0 });
+      const prev = contexts.get(context) || { action, scrollOffset: 0, pressTimer: null, longPressFired: false };
+      contexts.set(context, { ...prev, action: action || prev.action, settings, scrollOffset: 0 });
       renderContext(context);
+    } else if (event === "keyDown" || event === "dialDown") {
+      const info = contexts.get(context);
+      if (info && info.action === "com.mira.agents.purifier") {
+        if (info.pressTimer) clearTimeout(info.pressTimer);
+        info.longPressFired = false;
+        info.pressTimer = setTimeout(() => {
+          info.pressTimer = null;
+          info.longPressFired = true;
+          if (latestPurifier.power) {
+            controlPurifier({ power: false }, "POWER OFF");
+          } else {
+            controlPurifier({ power: true, mode: "auto" }, "ON · AUTO");
+          }
+        }, LONG_PRESS_MS);
+      }
     } else if (event === "keyUp" || event === "dialUp" || event === "touchTap") {
       const info = contexts.get(context);
-      if (info && info.action === "com.mira.agents.quota") {
+      if (info && info.action === "com.mira.agents.purifier") {
+        if (info.pressTimer) {
+          clearTimeout(info.pressTimer);
+          info.pressTimer = null;
+        }
+        if (info.longPressFired) {
+          info.longPressFired = false;
+          return;
+        }
+        const preset = getNextPurifierPreset();
+        controlPurifier(preset.payload, `-> ${preset.label}`);
+      } else if (info && info.action === "com.mira.agents.quota") {
         pollQuota(true);
       } else if (info && info.action === "com.mira.agents.slot") {
         const { item } = getSlotItem(info);
@@ -812,6 +1255,7 @@ function start() {
   ws.on("close", () => {
     if (pollTimer) clearInterval(pollTimer);
     if (quotaTimer) clearInterval(quotaTimer);
+    if (purifierTimer) clearInterval(purifierTimer);
     process.exit(0);
   });
 
